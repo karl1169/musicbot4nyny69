@@ -1,0 +1,246 @@
+npm init -y
+npm install discord.js @discordjs/voice ytdl-core dotenv
+const { Client, GatewayIntentBits, EmbedBuilder } = require('discord.js');
+const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus, NoSubscriberBehavior } = require('@discordjs/voice');
+const ytdl = require('ytdl-core');
+const dotenv = require('dotenv');
+
+dotenv.config();
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.MessageContent,
+  ],
+});
+
+// Simple queue system
+const queues = new Map();
+
+client.once('ready', () => {
+  console.log(`Logged in as ${client.user.tag}!`);
+});
+
+client.on('messageCreate', async (message) => {
+  if (message.author.bot) return;
+  if (!message.content.startsWith('!')) return;
+
+  const args = message.content.slice(1).trim().split(/ +/);
+  const command = args.shift().toLowerCase();
+
+  // Only allow commands in guild
+  if (!message.guild) return;
+
+  const guildId = message.guild.id;
+  const memberVoiceChannel = message.member.voice.channel;
+  const botVoiceChannel = message.guild.members.me.voice.channel;
+
+  // Helper to get or create queue
+  const getQueue = () => {
+    if (!queues.has(guildId)) {
+      queues.set(guildId, { songs: [], player: null, connection: null, loop: false });
+    }
+    return queues.get(guildId);
+  };
+
+  // Play function
+  const playSong = async (queue, song) => {
+    if (!song) {
+      queue.connection?.destroy();
+      queues.delete(guildId);
+      return;
+    }
+
+    const stream = ytdl(song.url, { filter: 'audioonly', quality: 'lowestaudio', highWaterMark: 1 << 25 });
+    const resource = createAudioResource(stream, { inlineVolume: true });
+    resource.volume?.setVolume(0.5); // 50% volume
+
+    const player = createAudioPlayer({
+      behaviors: { noSubscriber: NoSubscriberBehavior.Play },
+    });
+
+    player.play(resource);
+    queue.player = player;
+    queue.connection.subscribe(player);
+
+    // Send now playing message
+    const embed = new EmbedBuilder()
+      .setColor(0x00FF00)
+      .setTitle('🎵 Now Playing')
+      .setDescription(`[${song.title}](${song.url})`)
+      .addFields({ name: 'Requested by', value: song.requestedBy.tag, inline: true });
+
+    const channel = client.channels.cache.get(queue.textChannel);
+    if (channel) channel.send({ embeds: [embed] });
+
+    // When song ends
+    player.on(AudioPlayerStatus.Idle, () => {
+      if (queue.loop) {
+        // Re-add the same song to the end and shift? Or just replay?
+        // For simple loop, we just replay it
+        playSong(queue, song);
+      } else {
+        queue.songs.shift();
+        playSong(queue, queue.songs[0]);
+      }
+    });
+
+    // Error handling
+    player.on('error', (error) => {
+      console.error('Player error:', error);
+      queue.songs.shift();
+      playSong(queue, queue.songs[0]);
+    });
+  };
+
+  // ----- COMMANDS -----
+
+  if (command === 'play') {
+    if (!memberVoiceChannel) {
+      return message.reply('You need to be in a voice channel!');
+    }
+
+    const query = args.join(' ');
+    if (!query) return message.reply('Please provide a song name or URL.');
+
+    // Check if it's a valid YouTube URL, else search (simplified: just use as URL)
+    // For simplicity, we assume the user provides a valid YouTube link.
+    // To support search, you'd need YouTube API key and yt-search.
+    let url = query;
+    if (!ytdl.validateURL(url)) {
+      // If not a URL, we could do a search, but for this example we'll just reject.
+      return message.reply('Please provide a valid YouTube URL.');}
+
+    const songInfo = await ytdl.getInfo(url);
+    const song = {
+      title: songInfo.videoDetails.title,
+      url: songInfo.videoDetails.video_url,
+      requestedBy: message.author,
+    };
+
+    const queue = getQueue();
+    queue.songs.push(song);
+    queue.textChannel = message.channel.id;
+
+    if (!queue.connection) {
+      // Join voice channel
+      const connection = joinVoiceChannel({
+        channelId: memberVoiceChannel.id,
+        guildId: guildId,
+        adapterCreator: message.guild.voiceAdapterCreator,
+      });
+      queue.connection = connection;
+    }
+
+    // If nothing is playing, start playing
+    if (!queue.player  queue.player.state.status === AudioPlayerStatus.Idle) {
+      const nextSong = queue.songs[0];
+      if (nextSong) playSong(queue, nextSong);
+    } else {
+      // Already playing, just added to queue
+      const embed = new EmbedBuilder()
+        .setColor(0x00FF00)
+        .setTitle('📥 Added to Queue')
+        .setDescription([${song.title}](${song.url}))
+        .addFields({ name: 'Position', value: ${queue.songs.length}, inline: true });
+      message.reply({ embeds: [embed] });
+    }
+  }
+
+  else if (command === 'skip') {
+    const queue = getQueue();
+    if (!queue.player  queue.player.state.status !== AudioPlayerStatus.Playing) {
+      return message.reply('No song is currently playing.');
+    }
+    if (queue.songs.length > 1) {
+      queue.songs.shift();
+      const next = queue.songs[0];
+      if (next) {
+        playSong(queue, next);
+        message.reply('⏭️ Skipped!');
+      }
+    } else {
+      queue.songs.shift();
+      queue.player.stop();
+      queue.connection?.destroy();
+      queues.delete(guildId);
+      message.reply('⏭️ Skipped and queue is now empty.');
+    }
+  }
+
+  else if (command === 'stop') {
+    const queue = getQueue();
+    if (!queue.connection) {
+      return message.reply('I am not in a voice channel.');
+    }
+    queue.songs = [];
+    queue.player?.stop();
+    queue.connection.destroy();
+    queues.delete(guildId);
+    message.reply('⏹️ Stopped and left the voice channel.');
+  }
+
+  else if (command === 'queue') {
+    const queue = getQueue();
+    if (queue.songs.length === 0) {
+      return message.reply('Queue is empty.');
+    }
+    let queueText = queue.songs.map((song, index) => ${index + 1}. [${song.title}](${song.url}) - Requested by ${song.requestedBy.tag}).join('\n');
+    if (queueText.length > 2000) queueText = queueText.slice(0, 1997) + '...';
+    const embed = new EmbedBuilder()
+      .setColor(0x00FF00)
+      .setTitle('🎶 Queue')
+      .setDescription(queueText);
+    message.reply({ embeds: [embed] });
+  }
+
+  else if (command === 'nowplaying'  command === 'np') {
+    const queue = getQueue();
+    if (!queue.player 
+ queue.player.state.status !== AudioPlayerStatus.Playing) {
+      return message.reply('Nothing is playing.');
+    }
+    const currentSong = queue.songs[0];
+    if (!currentSong) return message.reply('No song.');
+    const embed = new EmbedBuilder()
+      .setColor(0x00FF00)
+      .setTitle('🎵 Now Playing')
+      .setDescription([${currentSong.title}](${currentSong.url}))
+      .addFields({ name: 'Requested by', value: currentSong.requestedBy.tag, inline: true });
+    message.reply({ embeds: [embed] });
+  }
+
+  else if (command === 'loop') {
+    const queue = getQueue();
+    if (!queue.player || queue.player.state.status !== AudioPlayerStatus.Playing) {
+      return message.reply('No song is playing.');
+    }
+    queue.loop = !queue.loop;
+    message.reply(🔁 Loop is now ${queue.loop ? 'enabled' : 'disabled'}.);
+  }
+
+  else if (command === 'leave') {
+    const queue = getQueue();
+    if (!queue.connection) {
+      return message.reply('I am not in a voice channel.');
+    }
+    queue.songs = [];
+    queue.player?.stop();
+    queue.connection.destroy();
+    queues.delete(guildId);
+    message.reply('👋 Left the voice channel.');
+  }
+});
+
+client.login(process.env.TOKEN);
+node index.js
+Command Description
+!play <YouTube URL> Plays the song (adds to queue).
+!skip Skips the current song.
+!stop Stops playback and clears the queue.
+!queue Shows the current queue.
+!nowplaying / !np Shows the currently playing song.
+!loop Toggles loop for the current song.
+!leave Makes the bot leave the voice channel.
